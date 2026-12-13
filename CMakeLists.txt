@@ -39,11 +39,7 @@ target_include_directories(raygui INTERFACE ${raygui_SOURCE_DIR}/src)
 message(${raygui_SOURCE_DIR}/src)
 
 # compile the client
-add_executable(catgame
-    catgame.c
-    puzzle.c
-    raygui_impl.c
-)
+add_executable(catgame catgame.c puzzle.c puzzle_catalog.c puzzle_progress.c raygui_impl.c)
 
 target_link_libraries(catgame PRIVATE raylib raygui)
 setup_target_warnings_and_sanitizers(catgame)
@@ -58,6 +54,7 @@ setup_target_warnings_and_sanitizers(catgame_gen)
 
 add_executable(puzzle_catalog_test puzzle_catalog_test.c puzzle.c puzzle_catalog.c)
 setup_target_warnings_and_sanitizers(puzzle_catalog_test)
+
 
 # copy compile_commands.json from the build dir to the source dir
 add_custom_target(copy_compile_commands ALL

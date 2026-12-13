@@ -6,6 +6,8 @@
 #include <string.h>
 #include <time.h>
 #include "puzzle.h"
+#include "puzzle_progress.h"
+#include "puzzle_catalog.h"
 
 #define ARRAY_LENGTH(x) (sizeof(x) / sizeof((x)[0]))
 #define GRID_IDX(col, row) ((col) * grid_size + (row))
@@ -1406,11 +1408,10 @@ bool SavePuzzleFile(const Grid* grid, const char* path) {
   return PuzzleSaveFile(&puzzle, path);
 }
 
-bool LoadPuzzleFile(Grid* grid, const char* path) {
-  PuzzleData puzzle;
-  if (!PuzzleLoadFile(&puzzle, path)) return false;
+bool LoadPuzzleData(Grid* grid, const PuzzleData* source) {
+  PuzzleData puzzle = *source;
   Grid loaded = {0};
-  memcpy(loaded.cells, puzzle.cells, sizeof(loaded.cells));
+    memcpy(loaded.cells, puzzle.cells, sizeof(loaded.cells));
   for (int color = 0; color < grid_size; color++) {
     loaded.circles[color] = (GridPos){-1, -1};
     loaded.colors[color] = (uint8_t)(color + 1);
@@ -1427,6 +1428,12 @@ bool LoadPuzzleFile(Grid* grid, const char* path) {
   grid->has_pending_circle = false;
   grid->lives = loaded.lives;
   return true;
+}
+
+bool LoadPuzzleFile(Grid* grid, const char* path) {
+  PuzzleData puzzle;
+  if (!PuzzleLoadFile(&puzzle, path)) return false;
+  return LoadPuzzleData(grid, &puzzle);
 }
 
 void DrawGameGrid(const Grid* grid, bool show_answer) {
@@ -2391,6 +2398,108 @@ void DrawGameStatus(const Grid* grid, bool show_answer) {
 }
 
 #ifndef CATGAME_STATS_RUNNER
+
+typedef enum AppScreen { SCREEN_MENU, SCREEN_PLAYING } AppScreen;
+
+static const char* const difficulty_names[PUZZLE_CATALOG_DIFFICULTY_COUNT] = {
+    "Beginner", "Easy", "Medium", "Hard", "Expert", "Master"};
+
+typedef struct Session {
+  PuzzleCatalog catalog;
+  PuzzleProgress progress;
+  const char* progress_path;
+  int difficulty;     /* difficulty slot being played */
+  int current_entry;  /* index into catalog.entries, -1 when none */
+  bool replaying;     /* every puzzle of this difficulty is already done */
+  bool recorded;      /* completion of the current puzzle already saved */
+  bool save_failed;   /* progress file could not be written */
+} Session;
+
+/* Loads the next unfinished puzzle of a difficulty that comes after after_id
+ * (0 = from the start). Once everything is finished it cycles through the
+ * completed puzzles instead ("replay"). */
+static bool StartNextPuzzle(Session* session, Grid* grid, int difficulty, uint32_t after_id) {
+  bool replaying = false;
+  int entry_index = PuzzleProgressNextPuzzle(&session->catalog, &session->progress, difficulty,
+                                             after_id, false);
+  if (entry_index < 0) {
+    entry_index = PuzzleProgressNextPuzzle(&session->catalog, &session->progress, difficulty,
+                                           after_id, true);
+    replaying = true;
+  }
+  if (entry_index < 0) return false;
+  if (!LoadPuzzleData(grid, &session->catalog.entries[entry_index].puzzle)) return false;
+  session->difficulty = difficulty;
+  session->current_entry = entry_index;
+  session->replaying = replaying;
+  session->recorded = false;
+  return true;
+}
+
+static Rectangle MenuButtonRect(int slot) {
+  float button_width = square_length * 6.0f;
+  return (Rectangle){(GetScreenWidth() - button_width) / 2.0f,
+                     square_length * (1.9f + 1.1f * (float)slot), button_width,
+                     square_length * 0.9f};
+}
+
+/* Returns true when a puzzle was started and the game screen should open. */
+static bool UpdateMenu(Session* session, Grid* grid) {
+  Vector2 mouse = GetMousePosition();
+  for (int slot = 0; slot < PUZZLE_CATALOG_DIFFICULTY_COUNT; slot++) {
+    bool clicked = IsMouseButtonPressed(MOUSE_LEFT_BUTTON) &&
+                   CheckCollisionPointRec(mouse, MenuButtonRect(slot));
+    bool pressed_key = IsKeyPressed(KEY_ONE + slot);
+    if ((clicked || pressed_key) && StartNextPuzzle(session, grid, slot, 0)) return true;
+  }
+  return false;
+}
+
+static void DrawMenu(const Session* session) {
+  const int title_size = square_length * 7 / 10;
+  const int label_size = square_length / 3;
+  const int note_size = square_length / 4;
+  const char* title = "Color Circles";
+  DrawText(title, (GetScreenWidth() - MeasureText(title, title_size)) / 2,
+           square_length * 4 / 10, title_size, RAYWHITE);
+  const char* hint = "Pick a difficulty (click or press 1-6)";
+  DrawText(hint, (GetScreenWidth() - MeasureText(hint, note_size)) / 2,
+           square_length * 12 / 10, note_size, LIGHTGRAY);
+
+  for (int slot = 0; slot < PUZZLE_CATALOG_DIFFICULTY_COUNT; slot++) {
+    size_t completed = 0;
+    size_t total = 0;
+    PuzzleProgressCounts(&session->catalog, &session->progress, slot, &completed, &total);
+    Rectangle rect = MenuButtonRect(slot);
+    bool enabled = total > 0;
+    bool hovered = enabled && CheckCollisionPointRec(GetMousePosition(), rect);
+    Color fill = !enabled ? (Color){55, 55, 55, max_a}
+                          : hovered ? (Color){115, 115, 115, max_a} : (Color){80, 80, 80, max_a};
+    DrawRectangleRec(rect, fill);
+    if (enabled && completed > 0) {
+      float bar_height = square_length / 12.0f;
+      DrawRectangleRec((Rectangle){rect.x, rect.y + rect.height - bar_height,
+                                   rect.width * (float)completed / (float)total, bar_height},
+                       (Color){90, 170, 110, max_a});
+    }
+    int text_y = (int)(rect.y + (rect.height - (float)label_size) / 2.0f);
+    DrawText(TextFormat("%d. %s", slot + 1, difficulty_names[slot]),
+             (int)rect.x + square_length / 3, text_y, label_size, enabled ? RAYWHITE : GRAY);
+    const char* status = total == 0           ? "no puzzles"
+                         : completed == total ? "all done - replay"
+                                              : TextFormat("%zu / %zu done", completed, total);
+    DrawText(status, (int)(rect.x + rect.width) - MeasureText(status, note_size) - square_length / 3,
+             (int)(rect.y + (rect.height - (float)note_size) / 2.0f), note_size,
+             enabled ? LIGHTGRAY : GRAY);
+  }
+
+  if (session->catalog.count == 0) {
+    const char* note = "No puzzles found. Generate some with catgame_gen.";
+    DrawText(note, (GetScreenWidth() - MeasureText(note, note_size)) / 2,
+             square_length * 91 / 10, note_size, ORANGE);
+  }
+}
+
 int main(int argc, char** argv) {
   srand((unsigned int)time(NULL));
   if (argc > 1 && strcmp(argv[1], "--test-ui-roundtrip") == 0) {
@@ -2465,28 +2574,43 @@ int main(int argc, char** argv) {
     return passed ? 0 : 1;
   }
 
+  /* --puzzle file : play a single puzzle file (no menu, no progress tracking)
+   * otherwise     : menu over the catalog, progress saved to the progress file */
   const char* puzzle_path = NULL;
+  const char* catalog_path = "build/puzzle_catalog.csv";
+  const char* progress_path = "build/puzzle_progress.txt";
   for (int argument = 1; argument < argc; argument++) {
     if (strcmp(argv[argument], "--puzzle") == 0 && argument + 1 < argc) {
       puzzle_path = argv[++argument];
       printf("Loading puzzle from %s\n", puzzle_path);
-    } else {
-      fprintf(stderr, "usage: %s [--puzzle file]\n", argv[0]);
-      return 2;
-    }
-  }
-
-  const char* catalog_path = NULL;
-  for (int argument = 1; argument < argc; argument++) {
-    if (strcmp(argv[argument], "--catalog") == 0 && argument + 1 < argc) {
+    } else if (strcmp(argv[argument], "--catalog") == 0 && argument + 1 < argc) {
       catalog_path = argv[++argument];
-      printf("Loading catalog from %s\n", catalog_path);
+    } else if (strcmp(argv[argument], "--progress") == 0 && argument + 1 < argc) {
+      progress_path = argv[++argument];
     } else {
-      fprintf(stderr, "usage: %s [--catalog file]\n", argv[0]);
+      fprintf(stderr, "usage: %s [--puzzle file] [--catalog file] [--progress file]\n", argv[0]);
       return 2;
     }
   }
 
+  Session session = {0};
+  session.current_entry = -1;
+  session.progress_path = progress_path;
+  if (puzzle_path == NULL) {
+    if (!PuzzleCatalogLoad(&session.catalog, catalog_path)) {
+      fprintf(stderr, "could not load catalog: %s\n", catalog_path);
+      return 1;
+    }
+    /* Refuse to start on an unreadable/foreign progress file rather than risk
+     * appending to (and so corrupting) it. */
+    if (!PuzzleProgressLoad(&session.progress, progress_path)) {
+      fprintf(stderr, "could not read progress file (wrong format?): %s\n", progress_path);
+      PuzzleCatalogFree(&session.catalog);
+      return 1;
+    }
+    printf("Loaded %zu puzzles from %s; progress is saved to %s\n", session.catalog.count,
+           catalog_path, progress_path);
+  }
 
   SetTargetFPS(fps);
 #if defined(PLATFORM_ANDROID)
@@ -2499,58 +2623,106 @@ int main(int argc, char** argv) {
   Grid grid = {0};
   screen_canvas.size = (PixelSize){GetScreenWidth(), GetScreenHeight()};
   PositionCanvases(&grid);
-  bool loaded_puzzle = puzzle_path != NULL ? LoadPuzzleFile(&grid, puzzle_path)
-                                          : BuildSolvableGrid(&grid, game_difficulty_scale);
-  if (!loaded_puzzle) {
-    fprintf(stderr, "failed to load or generate puzzle\n");
+  if (puzzle_path != NULL && !LoadPuzzleFile(&grid, puzzle_path)) {
+    fprintf(stderr, "failed to load puzzle: %s\n", puzzle_path);
     CloseWindow();
     return 1;
   }
 
+  AppScreen screen = puzzle_path != NULL ? SCREEN_PLAYING : SCREEN_MENU;
   GridPos last_cross_grid = {-1, -1};
   bool cross_drag_active = false;
   bool cross_drag_marked = false;
   bool show_answer = true;
   while (!WindowShouldClose()) {
-    if (IsKeyPressed(KEY_R)) {
-      bool reset = puzzle_path != NULL ? LoadPuzzleFile(&grid, puzzle_path)
-                                      : BuildSolvableGrid(&grid, game_difficulty_scale);
-      if (reset) show_answer = true;
-    }
-    if (grid.lives == 0 && IsKeyPressed(KEY_V)) show_answer = !show_answer;
-    GridPos mouse_grid = ScreenToGrid((ScreenPos){GetMouseX(), GetMouseY()}, grid.canvas);
-    if (IsMouseButtonPressed(MOUSE_RIGHT_BUTTON)) {
-      cross_drag_active = mouse_grid.x >= 0 && mouse_grid.y >= 0;
-      if (cross_drag_active) {
-        cross_drag_marked = !grid.crosses[GRID_IDX(mouse_grid.x, mouse_grid.y)];
-        ToggleCross(&grid, mouse_grid);
+    if (screen == SCREEN_MENU) {
+      if (UpdateMenu(&session, &grid)) {
+        screen = SCREEN_PLAYING;
+        show_answer = true;
+        cross_drag_active = false;
+        last_cross_grid = (GridPos){-1, -1};
       }
-      last_cross_grid = mouse_grid;
-    } else if (IsMouseButtonDown(MOUSE_RIGHT_BUTTON)) {
-      if (mouse_grid.x != last_cross_grid.x || mouse_grid.y != last_cross_grid.y) {
-        if (cross_drag_active) SetCross(&grid, mouse_grid, cross_drag_marked);
-        last_cross_grid = mouse_grid;
-      }
+    } else if (puzzle_path == NULL && IsKeyPressed(KEY_M)) {
+      screen = SCREEN_MENU;  /* unfinished puzzle is not saved; it comes up again next time */
     } else {
-      last_cross_grid = (GridPos){-1, -1};
-      cross_drag_active = false;
-      if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) HandleCircleClick(&grid, mouse_grid);
+      if (IsKeyPressed(KEY_R)) {
+        bool reset;
+        if (puzzle_path != NULL) {
+          reset = LoadPuzzleFile(&grid, puzzle_path);
+        } else {
+          /* skip past the current puzzle, so a failed one is not served again immediately */
+          uint32_t current_id = session.catalog.entries[session.current_entry].id;
+          reset = StartNextPuzzle(&session, &grid, session.difficulty, current_id);
+        }
+        if (reset) show_answer = true;
+      }
+      if (grid.lives == 0 && IsKeyPressed(KEY_V)) show_answer = !show_answer;
+      GridPos mouse_grid = ScreenToGrid((ScreenPos){GetMouseX(), GetMouseY()}, grid.canvas);
+      if (IsMouseButtonPressed(MOUSE_RIGHT_BUTTON)) {
+        cross_drag_active = mouse_grid.x >= 0 && mouse_grid.y >= 0;
+        if (cross_drag_active) {
+          cross_drag_marked = !grid.crosses[GRID_IDX(mouse_grid.x, mouse_grid.y)];
+          ToggleCross(&grid, mouse_grid);
+        }
+        last_cross_grid = mouse_grid;
+      } else if (IsMouseButtonDown(MOUSE_RIGHT_BUTTON)) {
+        if (mouse_grid.x != last_cross_grid.x || mouse_grid.y != last_cross_grid.y) {
+          if (cross_drag_active) SetCross(&grid, mouse_grid, cross_drag_marked);
+          last_cross_grid = mouse_grid;
+        }
+      } else {
+        last_cross_grid = (GridPos){-1, -1};
+        cross_drag_active = false;
+        if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) HandleCircleClick(&grid, mouse_grid);
+      }
+
+      /* autosave: record the puzzle the moment it is solved */
+      if (puzzle_path == NULL && !session.recorded && IsComplete(&grid) && grid.lives > 0) {
+        session.recorded = true;
+        if (!PuzzleProgressMarkComplete(&session.progress, session.progress_path,
+                                        &session.catalog.entries[session.current_entry])) {
+          session.save_failed = true;
+          fprintf(stderr, "could not save progress to %s\n", session.progress_path);
+        }
+      }
     }
 
     BeginDrawing();
     ClearBackground((Color){46, 46, 46, max_a});
-    DrawGameGrid(&grid, grid.lives == 0 && show_answer);
-    DrawGameStatus(&grid, show_answer);
-    if (IsComplete(&grid) && grid.lives > 0) {
-      const char* message = "Puzzle complete! Press R to play again";
-      int width = MeasureText(message, square_length / 2);
-      DrawText(message, (GetScreenWidth() - width) / 2, grid.canvas.origin.y + grid.canvas.size.height / 2,
-               square_length / 2, RAYWHITE);
+    if (screen == SCREEN_MENU) {
+      DrawMenu(&session);
+    } else {
+      DrawGameGrid(&grid, grid.lives == 0 && show_answer);
+      DrawGameStatus(&grid, show_answer);
+      if (puzzle_path == NULL) {
+        const int note_size = square_length / 4;
+        const int left = grid.lives_canvas.origin.x + note_size;
+        const int top = grid.lives_canvas.origin.y + square_length * 15 / 100;
+        DrawText("M: menu", left, top, note_size, GRAY);
+        if (session.save_failed)
+          DrawText("Progress not saved!", left, top + square_length * 4 / 10, note_size, RED);
+        const char* tag = TextFormat("%s #%u%s", difficulty_names[session.difficulty],
+                                     (unsigned int)session.catalog.entries[session.current_entry].id,
+                                     session.replaying ? " (replay)" : "");
+        DrawText(tag,
+                 grid.lives_canvas.origin.x + grid.lives_canvas.size.width -
+                     MeasureText(tag, note_size) - note_size,
+                 top, note_size, GRAY);
+      }
+      if (IsComplete(&grid) && grid.lives > 0) {
+        const char* message = puzzle_path != NULL ? "Puzzle complete! Press R to play again"
+                                                  : "Puzzle complete! R: next puzzle   M: menu";
+        int width = MeasureText(message, square_length / 2);
+        DrawText(message, (GetScreenWidth() - width) / 2,
+                 grid.canvas.origin.y + grid.canvas.size.height / 2, square_length / 2, RAYWHITE);
+      }
     }
     EndDrawing();
   }
 
   CloseWindow();
+  PuzzleProgressFree(&session.progress);
+  PuzzleCatalogFree(&session.catalog);
   return 0;
 }
 #endif
